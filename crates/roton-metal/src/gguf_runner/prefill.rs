@@ -50,7 +50,17 @@ struct Scratch {
 }
 
 impl Scratch {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(ctx: &MetalContext, cfg: DecodeModelConfig, rows: usize) -> Result<Self, String> {
+        Self::new_with_headroom(ctx, cfg, rows, 0)
+    }
+
+    fn new_with_headroom(
+        ctx: &MetalContext,
+        cfg: DecodeModelConfig,
+        rows: usize,
+        resident_bytes: u64,
+    ) -> Result<Self, String> {
         let d = cfg.hidden_size;
         let q = cfg.q_dim();
         let f = cfg.intermediate_size;
@@ -87,6 +97,7 @@ impl Scratch {
                 bytes as f64 / 1048576.0
             ));
         }
+        check_prefill_headroom(ctx.device_info(), resident_bytes, bytes as u64)?;
         let mut buffers = sizes.into_iter().map(|n| ctx.alloc_buffer(n));
         Ok(Self {
             x: buffers.next().unwrap()?,
@@ -104,6 +115,23 @@ impl Scratch {
             bytes,
         })
     }
+}
+
+fn check_prefill_headroom(
+    device: &DeviceInfo,
+    resident_bytes: u64,
+    scratch_bytes: u64,
+) -> Result<(), String> {
+    let cap = device.recommended_working_set_bytes;
+    if cap > 0 && resident_bytes.saturating_add(scratch_bytes) > cap {
+        return Err(format!(
+            "prefill scratch ({:.1} MiB) + model/KV residency ({:.2} GiB) exceeds Metal residency cap ({:.2} GiB); use a smaller --prefill-batch or --max-ctx",
+            scratch_bytes as f64 / MIB,
+            resident_bytes as f64 / GIB,
+            cap as f64 / GIB,
+        ));
+    }
+    Ok(())
 }
 
 impl GgufRunner {
@@ -133,7 +161,18 @@ impl GgufRunner {
         if backend == BackendPath::Metal4Mpp && !has_mpp {
             return Err("MPP prefill is unavailable; use --prefill-backend metal3".into());
         }
-        let mut s = Scratch::new(ctx, cfg, options.batch_size.min(ids.len()))?;
+        let resident_bytes = check_memory_budget(
+            ctx.device_info(),
+            self.mapped.mmap.page_aligned_len() as u64,
+            cfg,
+        )?
+        .total_bytes;
+        let mut s = Scratch::new_with_headroom(
+            ctx,
+            cfg,
+            options.batch_size.min(ids.len()),
+            resident_bytes,
+        )?;
         let d = cfg.hidden_size;
         let q_dim = cfg.q_dim();
         let hd = cfg.head_dim();
@@ -640,6 +679,23 @@ mod tests {
             }
             assert_eq!(y.as_f32_slice()[rows * d], 12345.0);
         }
+    }
+
+    #[test]
+    fn prefill_headroom_guard_rejects_oversized_scratch_on_tight_residency() {
+        let m5_air_16gb = DeviceInfo {
+            name: "Apple M5".into(),
+            recommended_working_set_bytes: (11.8 * GIB) as u64,
+            physical_memory_bytes: 16 * 1024 * 1024 * 1024,
+            has_unified_memory: true,
+            supports_metal4: true,
+            gpu_family: 10,
+        };
+        let resident = (11.6 * GIB) as u64;
+        // 64 MiB fits within 11.8 GiB, 300 MiB pushes total over 11.8 GiB
+        assert!(check_prefill_headroom(&m5_air_16gb, resident, 64 * 1024 * 1024).is_ok());
+        let err = check_prefill_headroom(&m5_air_16gb, resident, 300 * 1024 * 1024).unwrap_err();
+        assert!(err.contains("exceeds Metal residency cap"), "{err}");
     }
 
     #[test]

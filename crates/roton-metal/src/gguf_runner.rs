@@ -10,7 +10,102 @@ use roton_core::sampler::{Sampler, SamplerConfig};
 use roton_core::tokenizer::Tokenizer;
 
 use crate::transformer::{DecodeModelConfig, DecodeState};
-use crate::{GqaConfig, MetalBuffer, MetalContext, QuantGemvConfig, QuantGemvKind, RmsNormConfig};
+use crate::{
+    DeviceInfo, GqaConfig, MetalBuffer, MetalContext, QuantGemvConfig, QuantGemvKind, RmsNormConfig,
+};
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MIB: f64 = 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub weights_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub decode_scratch_bytes: u64,
+    pub total_bytes: u64,
+    pub residency_cap_bytes: u64,
+}
+
+fn kv_bytes_per_token(cfg: DecodeModelConfig) -> Result<u64, String> {
+    (cfg.num_layers as u64)
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(cfg.kv_dim() as u64))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "KV cache size overflows u64".to_string())
+}
+
+fn decode_scratch_bytes(cfg: DecodeModelConfig) -> Result<u64, String> {
+    let elements = [
+        (3usize, cfg.hidden_size),
+        (2, cfg.q_dim()),
+        (2, cfg.kv_dim()),
+        (3, cfg.intermediate_size),
+        (1, cfg.vocab_size),
+    ];
+    let mut total_elems = 0u64;
+    for (count, dim) in elements {
+        let n = (count as u64)
+            .checked_mul(dim as u64)
+            .ok_or_else(|| "decode scratch size overflows u64".to_string())?;
+        total_elems = total_elems
+            .checked_add(n)
+            .ok_or_else(|| "decode scratch size overflows u64".to_string())?;
+    }
+    total_elems
+        .checked_mul(4)
+        .ok_or_else(|| "decode scratch size overflows u64".to_string())
+}
+
+/// Checks whether model weights, KV cache, and decode scratch fit within Metal's
+/// `recommendedMaxWorkingSetSize` so unified-memory Macs (e.g. 16 GiB Airs) do not
+/// silently hit swap thrashing. A `recommended_working_set_bytes` of 0 disables the cap.
+pub fn check_memory_budget(
+    device: &DeviceInfo,
+    weights_bytes: u64,
+    cfg: DecodeModelConfig,
+) -> Result<MemoryBudget, String> {
+    let per_token_kv = kv_bytes_per_token(cfg)?;
+    let kv_cache_bytes = per_token_kv
+        .checked_mul(cfg.max_seq_len as u64)
+        .ok_or_else(|| "KV cache size overflows u64".to_string())?;
+    let decode_scratch_bytes = decode_scratch_bytes(cfg)?;
+    let total_bytes = weights_bytes
+        .checked_add(kv_cache_bytes)
+        .and_then(|v| v.checked_add(decode_scratch_bytes))
+        .ok_or_else(|| "total model memory estimate overflows u64".to_string())?;
+
+    let cap = device.recommended_working_set_bytes;
+    if cap > 0 && total_bytes > cap {
+        let base_bytes = weights_bytes.saturating_add(decode_scratch_bytes);
+        if base_bytes >= cap || per_token_kv == 0 {
+            return Err(format!(
+                "model weights ({:.2} GiB) + decode scratch ({:.1} MiB) exceed Metal residency cap ({:.2} GiB on {:.1} GiB unified memory); use a smaller quantization or model to avoid swap thrashing",
+                weights_bytes as f64 / GIB,
+                decode_scratch_bytes as f64 / MIB,
+                cap as f64 / GIB,
+                device.physical_memory_gb(),
+            ));
+        }
+        let safe_max_ctx = (cap - base_bytes) / per_token_kv;
+        return Err(format!(
+            "estimated memory ({:.2} GiB = {:.2} GiB weights + {:.2} GiB KV cache for max_ctx={}) exceeds Metal residency cap ({:.2} GiB on {:.1} GiB unified memory); reduce --max-ctx to <= {safe_max_ctx} to avoid swap thrashing",
+            total_bytes as f64 / GIB,
+            weights_bytes as f64 / GIB,
+            kv_cache_bytes as f64 / GIB,
+            cfg.max_seq_len,
+            cap as f64 / GIB,
+            device.physical_memory_gb(),
+        ));
+    }
+
+    Ok(MemoryBudget {
+        weights_bytes,
+        kv_cache_bytes,
+        decode_scratch_bytes,
+        total_bytes,
+        residency_cap_bytes: cap,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 struct MatrixRef {
@@ -331,20 +426,6 @@ impl GgufRunner {
             }
         }
 
-        // Zero-copy Metal view over the entire read-only mmap region.
-        let weights_buf = unsafe {
-            ctx.wrap_nocopy_buffer(mapped.mmap.as_ptr(), mapped.mmap.page_aligned_len())
-        }?;
-
-        let mut stop_tokens = vec![tokenizer.eos_id];
-        for special in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
-            if let Some(id) = tokenizer.token_id(special)
-                && !stop_tokens.contains(&id)
-            {
-                stop_tokens.push(id);
-            }
-        }
-
         let rope_neox = matches!(tcfg.architecture.as_str(), "qwen2" | "qwen3");
         let cfg = DecodeModelConfig {
             vocab_size,
@@ -360,6 +441,26 @@ impl GgufRunner {
             rope_neox,
             swiglu_clamp: 0.0,
         };
+
+        check_memory_budget(
+            ctx.device_info(),
+            mapped.mmap.page_aligned_len() as u64,
+            cfg,
+        )?;
+
+        // Zero-copy Metal view over the entire read-only mmap region.
+        let weights_buf = unsafe {
+            ctx.wrap_nocopy_buffer(mapped.mmap.as_ptr(), mapped.mmap.page_aligned_len())
+        }?;
+
+        let mut stop_tokens = vec![tokenizer.eos_id];
+        for special in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+            if let Some(id) = tokenizer.token_id(special)
+                && !stop_tokens.contains(&id)
+            {
+                stop_tokens.push(id);
+            }
+        }
 
         Ok(Self {
             weights_buf,
@@ -1551,5 +1652,66 @@ mod tests {
             drop(runner);
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn dynamic_memory_cap_guards_prevent_16gb_swap_thrashing() {
+        let m5_air_16gb = DeviceInfo {
+            name: "Apple M5".into(),
+            recommended_working_set_bytes: (11.8 * GIB) as u64,
+            physical_memory_bytes: 16 * 1024 * 1024 * 1024,
+            has_unified_memory: true,
+            supports_metal4: true,
+            gpu_family: 10,
+        };
+        let mbp_48gb = DeviceInfo {
+            name: "Apple M5 Pro".into(),
+            recommended_working_set_bytes: 36 * 1024 * 1024 * 1024,
+            physical_memory_bytes: 48 * 1024 * 1024 * 1024,
+            has_unified_memory: true,
+            supports_metal4: true,
+            gpu_family: 10,
+        };
+
+        let mut cfg = DecodeModelConfig {
+            vocab_size: 151_936,
+            hidden_size: 4096,
+            intermediate_size: 12288,
+            num_layers: 36,
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            max_seq_len: 4096,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            rope_neox: true,
+            swiglu_clamp: 0.0,
+        };
+        // ~10.0 GiB weights + ~1.125 GiB KV cache (4096 ctx) fits within 11.8 GiB cap
+        let weights_10gb = 10 * 1024 * 1024 * 1024;
+        let budget = check_memory_budget(&m5_air_16gb, weights_10gb, cfg).unwrap();
+        assert!(budget.total_bytes <= m5_air_16gb.recommended_working_set_bytes);
+
+        // Increasing max_ctx to 16384 pushes KV cache to ~4.5 GiB -> rejected with safe_max_ctx
+        cfg.max_seq_len = 16384;
+        let err = check_memory_budget(&m5_air_16gb, weights_10gb, cfg).unwrap_err();
+        assert!(err.contains("exceeds Metal residency cap"), "{err}");
+        assert!(err.contains("reduce --max-ctx to <="), "{err}");
+
+        // Same model + 16384 ctx fits comfortably on 48 GB MacBook Pro
+        assert!(check_memory_budget(&mbp_48gb, weights_10gb, cfg).is_ok());
+
+        // Weights alone exceeding 11.8 GiB are rejected even at max_ctx=1
+        cfg.max_seq_len = 1;
+        let weights_12gb = 12 * 1024 * 1024 * 1024;
+        let err = check_memory_budget(&m5_air_16gb, weights_12gb, cfg).unwrap_err();
+        assert!(err.contains("use a smaller quantization or model"), "{err}");
+
+        // Unknown cap (0) disables the guard
+        let unknown = DeviceInfo {
+            recommended_working_set_bytes: 0,
+            ..m5_air_16gb
+        };
+        assert!(check_memory_budget(&unknown, weights_12gb, cfg).is_ok());
     }
 }
